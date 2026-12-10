@@ -32,7 +32,9 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.delegateTask(scope, input);
+      return yield* input.children === undefined
+        ? service.delegateTask(scope, input)
+        : service.delegateTasks(scope, { ...input, children: input.children });
     }),
   ),
   task_status: McpToolAccess.actsAsCaller(({ taskId }) =>

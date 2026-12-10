@@ -1665,6 +1665,44 @@ it.effect("the same key from another provider session is another task", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("`children` entries there start without reading it, apart from a plain call", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      const task = "Run the full suite on the box.";
+      const target = { environmentId: box.environmentId };
+      // Reads there wait, so an entry that read its thread there would hold the next one.
+      yield* Ref.set(thread.holdRead, true);
+      const batch = yield* a.call("delegate_task", {
+        task,
+        children: [{ target }, { target }],
+        clientRequestId: "suite",
+      });
+      yield* Deferred.succeed(thread.releaseRead, undefined);
+      const plain = yield* a.call("delegate_task", { task, target, clientRequestId: "suite:0" });
+      expect(
+        [batch.isError, plain.isError],
+        JSON.stringify([batch.content, plain.content]),
+      ).toEqual([false, false]);
+      type Started = { taskId: NodeId; remoteChild: { threadId: ThreadId } };
+      const [entry] = (batch.structuredContent as { tasks: ReadonlyArray<Started> }).tasks;
+      const single = plain.structuredContent as Started;
+      expect(single.taskId).not.toBe(entry!.taskId);
+      expect(single.remoteChild.threadId).not.toBe(entry!.remoteChild.threadId);
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(3);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect.each(["Working before the provider failed."])(
   "reports the failed remote run's error instead of its earlier reply (%s)",
   (reply) =>

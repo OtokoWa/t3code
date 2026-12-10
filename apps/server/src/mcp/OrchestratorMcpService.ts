@@ -11,6 +11,7 @@ import {
   TurnItemId,
   type OrchestrationV2ForceStopThreadResult,
   type OrchestrationV2Run,
+  type OrchestrationV2RunStatus,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
@@ -25,6 +26,7 @@ import {
   type OrchestratorMcpCreatedThread,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
+  type OrchestratorMcpDelegateTaskBatchResult,
   type OrchestratorMcpDeleteScheduledTaskInput,
   type OrchestratorMcpRequestSecretInput,
   type OrchestratorMcpRequestSecretResult,
@@ -91,8 +93,10 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -213,8 +217,16 @@ export interface OrchestratorMcpServiceShape {
   ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>;
   readonly delegateTask: (
     scope: McpInvocationScope,
-    input: OrchestratorMcpDelegateTaskInput,
+    /** `slot`: the entry's index in a `children` call, so its keys never match a plain call's. */
+    input: OrchestratorMcpDelegateTaskInput & { readonly slot?: number },
   ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
+  /** `delegate_task` with `children`: one child per entry, all given `task`. */
+  readonly delegateTasks: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpDelegateTaskInput & {
+      readonly children: NonNullable<OrchestratorMcpDelegateTaskInput["children"]>;
+    },
+  ) => Effect.Effect<OrchestratorMcpDelegateTaskBatchResult, OrchestratorMcpFailure>;
   readonly taskStatus: (
     scope: McpInvocationScope,
     taskId: NodeId,
@@ -905,7 +917,7 @@ function stableCommandId(input: {
   readonly scope: McpInvocationScope;
   readonly requestKey: string;
   readonly operation: string;
-  readonly index?: number;
+  readonly index?: number | undefined;
 }): CommandId {
   return CommandId.make(
     [
@@ -2046,6 +2058,8 @@ const make = Effect.gen(function* () {
     waitTimedOut = false,
     acknowledgeTerminal = false,
     acknowledgementOperation = "task-status-acknowledge",
+    /** A linked task's run status from its launch there (null: no run yet), not read again. */
+    launchStatus?: OrchestrationV2RunStatus | null,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
@@ -2058,7 +2072,7 @@ const make = Effect.gen(function* () {
       return yield* taskNotFound(scope, taskId);
     }
     if (task.childThreadId === null) {
-      return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal);
+      return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal, launchStatus);
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -2348,10 +2362,13 @@ const make = Effect.gen(function* () {
     task: OrchestrationV2Subagent,
     waitTimedOut: boolean,
     acknowledgeTerminal: boolean,
+    launchStatus?: OrchestrationV2RunStatus | null,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
-        ? (yield* remoteDelegation.runStatus(scope, task)) === "starting"
+        ? (launchStatus === undefined
+            ? yield* remoteDelegation.runStatus(scope, task)
+            : launchStatus) === "starting"
           ? "starting"
           : "running"
         : task.status === "completed" ||
@@ -2619,7 +2636,7 @@ const make = Effect.gen(function* () {
     return task;
   });
 
-  return OrchestratorMcpService.of({
+  const service = OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -3136,14 +3153,17 @@ const make = Effect.gen(function* () {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
-        const { taskId } = yield* remoteDelegation.delegate(scope, {
+        const { taskId, status } = yield* remoteDelegation.delegate(scope, {
           ...input,
           ...(title === undefined ? {} : { title }),
           target: { ...input.target, environmentId },
         });
+        // An entry tells starting from running by its launch, so no slow read there holds the next.
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
-          : readTask(scope, taskId, false, true);
+          : input.slot === undefined
+            ? readTask(scope, taskId, false, true)
+            : readTask(scope, taskId, false, false, undefined, status);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
       if (
@@ -3174,6 +3194,7 @@ const make = Effect.gen(function* () {
         scope,
         requestKey: key,
         operation: "delegate-task",
+        index: input.slot,
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const target = yield* resolveTargetRechecking({
@@ -3329,11 +3350,65 @@ const make = Effect.gen(function* () {
               runId: childRunEvent.event.payload.id,
             });
           }
+          // An entry's reply carries no report, so it acknowledges nothing: its wake brings it.
           return yield* input.mode === "wait"
             ? awaitTask(scope, taskId, key, input.timeoutMs, restore)
-            : restore(readTask(scope, taskId, false, true));
+            : restore(readTask(scope, taskId, false, input.slot === undefined));
         }),
       );
+    }),
+    delegateTasks: Effect.fn("OrchestratorMcpService.delegateTasks")(function* (
+      callerScope,
+      { task, children, clientRequestId, target, title, mode, timeoutMs, ...shared },
+    ) {
+      if (
+        target !== undefined ||
+        title !== undefined ||
+        mode === "wait" ||
+        timeoutMs !== undefined
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "With `children`, put `target` and `title` in each entry, and omit `mode: 'wait'` and `timeoutMs`: children run async.",
+        );
+      }
+      const key = yield* requestKey(clientRequestId);
+      const results = yield* Effect.forEach(children, ({ extra, ...child }, index) =>
+        service
+          .delegateTask(callerScope, {
+            ...shared,
+            ...child,
+            task: extra?.trim() ? `${task}\n\n${extra}` : task,
+            mode: "async",
+            clientRequestId: key,
+            slot: index,
+          })
+          .pipe(
+            // Each entry keeps only its slot, so no report is held until the last one starts.
+            Effect.map((started) => ({
+              slot: Struct.pick(started, [
+                "taskId",
+                "childThreadId",
+                "remoteChild",
+                "link",
+                "status",
+                "providerInstanceId",
+                "model",
+              ]),
+              next: started.next,
+            })),
+            Effect.result,
+          ),
+      );
+      const next = results
+        .map((result) => (Result.isSuccess(result) ? result.success.next : undefined))
+        .find((text) => text !== undefined);
+      const tasks = results.map((result) =>
+        Result.isSuccess(result)
+          ? result.success.slot
+          : { error: `${result.failure.code}: ${result.failure.message}` },
+      );
+      return next === undefined ? { tasks } : { tasks, next };
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
@@ -4266,6 +4341,7 @@ const make = Effect.gen(function* () {
         );
     }),
   });
+  return service;
 });
 
 export const layer: Layer.Layer<

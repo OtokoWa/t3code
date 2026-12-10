@@ -188,13 +188,34 @@ export const OrchestratorMcpTerminalDelegatedTaskStatus = Schema.Literals([
 export type OrchestratorMcpTerminalDelegatedTaskStatus =
   typeof OrchestratorMcpTerminalDelegatedTaskStatus.Type;
 
+// Some providers send the whole target object as JSON text.
+const OrchestratorMcpDelegateTarget = Schema.optional(
+  Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
+);
+
+const OrchestratorMcpDelegateTaskChild = Schema.Struct({
+  target: OrchestratorMcpDelegateTarget,
+  title: Schema.optional(OrchestratorMcpTitle),
+  // Plain string, so a blank entry means none and the description reaches the tool list.
+  extra: Schema.optional(
+    Schema.String.check(Schema.isMaxLength(120_000)).annotate({
+      description: "Added after `task` for this child only.",
+    }),
+  ),
+});
+
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
-  // Some providers send the whole target object as JSON text.
-  target: Schema.optional(
-    Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
-  ),
+  target: OrchestratorMcpDelegateTarget,
   title: Schema.optional(OrchestratorMcpTitle),
+  children: Schema.optional(
+    Schema.Array(OrchestratorMcpDelegateTaskChild)
+      .check(Schema.isMinLength(1), Schema.isMaxLength(50))
+      .annotate({
+        description:
+          "One child per entry, all given `task`. Async. Use instead of several calls with one brief.",
+      }),
+  ),
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
@@ -283,6 +304,29 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
+
+const delegateTaskResultFields = OrchestratorMcpDelegateTaskResult.fields;
+
+export const OrchestratorMcpDelegateTaskBatchResult = Schema.Struct({
+  /** One entry per child, in `children` order. Reports come with wakes or `task_status`. */
+  tasks: Schema.Array(
+    Schema.Union([
+      Schema.Struct({
+        taskId: delegateTaskResultFields.taskId,
+        childThreadId: delegateTaskResultFields.childThreadId,
+        remoteChild: delegateTaskResultFields.remoteChild,
+        link: delegateTaskResultFields.link,
+        status: delegateTaskResultFields.status,
+        providerInstanceId: delegateTaskResultFields.providerInstanceId,
+        model: delegateTaskResultFields.model,
+      }),
+      Schema.Struct({ error: Schema.String }),
+    ]),
+  ),
+  next: Schema.optional(OrchestratorMcpRunningTaskNext),
+});
+export type OrchestratorMcpDelegateTaskBatchResult =
+  typeof OrchestratorMcpDelegateTaskBatchResult.Type;
 
 export const OrchestratorMcpTaskStatusInput = Schema.Struct({
   taskId: NodeId,

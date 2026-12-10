@@ -2571,6 +2571,121 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  it.effect("delegates one brief to each child, reports refusals in place, and acks nothing", () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const taskFor = (index: number) => ({
+        id: NodeId.make(`${taskId}-${index}`),
+        threadId: parentThreadId,
+        runId: parentRunId,
+        parentNodeId,
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        providerThreadId: null,
+        childThreadId,
+        nativeTaskRef: null,
+        prompt: "Summarize the diff.",
+        title: null,
+        model: "gpt-5.4",
+        // The first child already finished, as on a retry.
+        status: index === 0 ? "completed" : "running",
+        result: index === 0 ? "Done." : null,
+        startedAt: null,
+        completedAt: null,
+      });
+      const layerDependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          getThreadRecords: (threadId) =>
+            Ref.get(dispatched).pipe(
+              Effect.map((commands) =>
+                threadId === parentThreadId
+                  ? parentProjection(
+                      commands.flatMap((command, index) =>
+                        (command as { type: string }).type === "delegated_task.request"
+                          ? [taskFor(index)]
+                          : [],
+                      ),
+                    )
+                  : childProjection,
+              ),
+            ),
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          dispatch: (command) =>
+            Ref.modify(dispatched, (commands) => [
+              {
+                sequence: 1,
+                storedEvents: [
+                  {
+                    sequence: 1,
+                    commandId: null,
+                    event: { type: "subagent.updated", payload: taskFor(commands.length) },
+                  },
+                ],
+              } as never,
+              [...commands, command],
+            ]),
+        }),
+        providerRegistryLayer([
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
+          }),
+        ]),
+        adapterRegistryLayer([codexInstanceId]),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ServerSettings.layerTest(),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* service.delegateTasks(scope, {
+          task: "Summarize the diff.",
+          children: [
+            { target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" } },
+            { target: { providerInstanceId: ProviderInstanceId.make("missing") } },
+            { title: "Second", extra: "Write to second.md." },
+          ],
+          clientRequestId: "batch",
+        });
+        yield* service.delegateTask(scope, { task: "Plain.", clientRequestId: "batch:0" });
+        const commands = (yield* Ref.get(dispatched)) as ReadonlyArray<{
+          type: string;
+          commandId: string;
+          task: string;
+        }>;
+        // The finished child's report is left to its wake: nothing is acknowledged.
+        assert.deepEqual(
+          commands.map((command) => command.type.split(".").at(-1)),
+          ["request", "request", "request"],
+        );
+        assert.notProperty(result.tasks[0], "summary");
+        const requests = commands.filter((command) => command.type === "delegated_task.request");
+        assert.deepEqual(
+          requests.map((command) => command.task),
+          ["Summarize the diff.", "Summarize the diff.\n\nWrite to second.md.", "Plain."],
+        );
+        // A plain call keeps main's receipt key; each entry gets its own.
+        const receipts = requests.map((command) => command.commandId.split(":delegate-task:")[1]);
+        assert.equal(receipts[2], "batch%3A0");
+        assert.equal(new Set(receipts).size, 3);
+        assert.deepEqual(
+          result.tasks.map((slot) => ("error" in slot ? slot.error.split(":")[0] : slot.taskId)),
+          [taskFor(0).id, "provider_unavailable", taskFor(1).id],
+        );
+        assert.isString(result.next);
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+    }),
+  );
+
   it.effect.each(["async", "wait"] as const)(
     "prepares a delegated child whose %s caller goes away after its run commits",
     (mode) =>
@@ -3003,7 +3118,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     completionWake: "settled_only",
                   });
                   const parent = yield* orchestrator.getThreadProjection(parentThreadId);
-                  return { taskId: parent.subagents[0]!.id };
+                  return { taskId: parent.subagents[0]!.id, status: null };
                 }).pipe(Effect.orDie),
               runStatus: () => Effect.succeed(null),
             });
