@@ -11,6 +11,7 @@ import {
   OrchestratorMcpThreadHandoffResult,
   OrchestratorMcpCreateThreadsInput,
   OrchestratorMcpCreateThreadsResult,
+  OrchestratorMcpDelegateTaskBatchResult,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpDeleteScheduledTaskInput,
@@ -91,11 +92,18 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+// The MCP spec requires an object-root outputSchema. A union alone advertises a bare `anyOf`,
+// which the TypeScript SDK's tools/list parser rejects, taking every tool with it.
+const objectRoot = Schema.makeFilter(() => true, { toJsonSchema: () => ({ type: "object" }) });
+
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
     "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
   parameters: OrchestratorMcpDelegateTaskInput,
-  success: OrchestratorMcpDelegateTaskResult,
+  success: Schema.Union([
+    OrchestratorMcpDelegateTaskResult,
+    OrchestratorMcpDelegateTaskBatchResult,
+  ]).check(objectRoot),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,

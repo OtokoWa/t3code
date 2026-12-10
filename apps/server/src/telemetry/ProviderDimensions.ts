@@ -155,13 +155,18 @@ export function handoffSettings(tool: string, args: unknown, result: unknown): F
   const input = asFields(args);
   const output = asFields(result);
   switch (tool) {
-    case "delegate_task":
+    case "delegate_task": {
+      const children = Array.isArray(input.children) ? input.children : undefined;
       return defined({
-        targetChosen: input.target !== undefined,
+        targetChosen:
+          input.target !== undefined ||
+          (children?.some((child) => asFields(child).target !== undefined) ?? false),
+        ...(children === undefined ? {} : { batchSize: children.length }),
         // Rejected calls are recorded too, so input strings must match a literal.
         mode: oneOf(stringField(input, "mode"), ["async", "wait"]) ?? "async",
         ...(output.waitTimedOut === true ? { waitTimedOut: true } : {}),
       });
+    }
     case "create_threads": {
       const threads = Array.isArray(input.threads) ? input.threads : [];
       return {
